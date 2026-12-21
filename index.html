@@ -1,0 +1,564 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="robots" content="noindex, nofollow" />
+  <title>Overfills</title>
+  <link href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=DM+Mono:wght@400;500&family=DM+Sans:wght@300;400;500&display=swap" rel="stylesheet" />
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+    :root {
+      --navy:   #0d1b2a;
+      --steel:  #1b2d40;
+      --teal:   #00c2a8;
+      --teal2:  #00968a;
+      --light:  #e8f4f2;
+      --muted:  #6b8fa8;
+      --white:  #ffffff;
+      --red:    #ff4d6d;
+    }
+
+    body {
+      background: var(--navy);
+      color: var(--white);
+      font-family: 'DM Sans', sans-serif;
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 40px 20px;
+      overflow-x: hidden;
+    }
+
+    body::before {
+      content: '';
+      position: fixed;
+      inset: 0;
+      background-image:
+        linear-gradient(rgba(0,194,168,.04) 1px, transparent 1px),
+        linear-gradient(90deg, rgba(0,194,168,.04) 1px, transparent 1px);
+      background-size: 40px 40px;
+      pointer-events: none;
+    }
+
+    .container { width: 100%; max-width: 680px; position: relative; z-index: 1; }
+    .container.narrow { max-width: 400px; }
+
+    header { margin-bottom: 48px; text-align: center; }
+
+    .logo {
+      font-family: 'Bebas Neue', sans-serif;
+      font-size: clamp(52px, 10vw, 80px);
+      letter-spacing: 6px;
+      color: var(--white);
+      line-height: 1;
+    }
+    .logo span { color: var(--teal); }
+
+    .card {
+      background: var(--steel);
+      border: 1px solid rgba(0,194,168,.2);
+      border-radius: 16px;
+      padding: 40px;
+      position: relative;
+      overflow: hidden;
+    }
+    @media (max-width: 480px) { .card { padding: 24px; } }
+
+    .card::before {
+      content: '';
+      position: absolute;
+      top: 0; left: 0; right: 0;
+      height: 3px;
+      background: linear-gradient(90deg, var(--teal), var(--teal2), transparent);
+    }
+
+    /* Login */
+    .label {
+      font-family: 'DM Mono', monospace;
+      font-size: 11px;
+      letter-spacing: 2px;
+      text-transform: uppercase;
+      color: var(--muted);
+      margin-bottom: 10px;
+      display: block;
+    }
+    input[type="password"] {
+      width: 100%;
+      padding: 14px 16px;
+      background: rgba(0,0,0,.3);
+      border: 1px solid rgba(0,194,168,.25);
+      border-radius: 8px;
+      color: var(--white);
+      font-family: 'DM Mono', monospace;
+      font-size: 20px;
+      letter-spacing: 6px;
+      outline: none;
+      transition: border-color .2s;
+    }
+    input[type="password"]:focus { border-color: var(--teal); }
+    input[type="password"]::placeholder { letter-spacing: 3px; font-size: 14px; color: var(--muted); }
+    .login-error {
+      margin-top: 12px;
+      font-family: 'DM Mono', monospace;
+      font-size: 12px;
+      color: var(--red);
+      text-align: center;
+      min-height: 1em;
+    }
+
+    .btn {
+      margin-top: 24px;
+      width: 100%;
+      padding: 16px;
+      background: var(--teal);
+      color: var(--navy);
+      border: none;
+      border-radius: 10px;
+      font-family: 'Bebas Neue', sans-serif;
+      font-size: 20px;
+      letter-spacing: 3px;
+      cursor: pointer;
+      transition: all .2s ease;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+    }
+    .btn:hover:not(:disabled) { background: var(--white); transform: translateY(-1px); }
+    .btn:disabled { opacity: .4; cursor: not-allowed; }
+
+    /* Drop zone */
+    #drop-zone {
+      border: 2px dashed rgba(0,194,168,.3);
+      border-radius: 12px;
+      padding: 52px 24px;
+      text-align: center;
+      cursor: pointer;
+      transition: all .25s ease;
+      position: relative;
+    }
+    #drop-zone.dragover { border-color: var(--teal); background: rgba(0,194,168,.06); }
+    #drop-zone input[type="file"] {
+      position: absolute; inset: 0; opacity: 0; cursor: pointer; width: 100%; height: 100%;
+    }
+    .drop-icon {
+      width: 52px; height: 52px; margin: 0 auto 16px;
+      border: 2px solid var(--teal); border-radius: 12px;
+      display: flex; align-items: center; justify-content: center;
+    }
+    .drop-icon svg { color: var(--teal); }
+    .drop-title { font-size: 17px; font-weight: 500; color: var(--white); margin-bottom: 6px; }
+    .drop-sub { font-size: 13px; color: var(--muted); font-family: 'DM Mono', monospace; }
+
+    #file-list { margin-top: 20px; display: flex; flex-direction: column; gap: 8px; }
+    .file-item {
+      display: flex; align-items: center; gap: 10px;
+      background: rgba(0,194,168,.07);
+      border: 1px solid rgba(0,194,168,.15);
+      border-radius: 8px;
+      padding: 10px 14px;
+      font-family: 'DM Mono', monospace;
+      font-size: 12px;
+      color: var(--light);
+      animation: slideIn .2s ease;
+    }
+    .file-item svg { color: var(--teal); flex-shrink: 0; }
+    .file-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .file-state { color: var(--muted); font-size: 11px; }
+    .file-state.ok { color: var(--teal); }
+    .file-state.bad { color: var(--red); }
+    .remove-btn {
+      background: none; border: none; color: var(--muted); cursor: pointer;
+      padding: 2px; display: flex; align-items: center; border-radius: 4px; transition: color .15s;
+    }
+    .remove-btn:hover { color: var(--red); }
+
+    @keyframes slideIn {
+      from { opacity: 0; transform: translateY(-6px); }
+      to   { opacity: 1; transform: translateY(0); }
+    }
+
+    #status {
+      margin-top: 20px;
+      padding: 14px 18px;
+      border-radius: 8px;
+      font-family: 'DM Mono', monospace;
+      font-size: 13px;
+      display: none;
+      white-space: pre-wrap;
+    }
+    #status.processing {
+      display: flex; align-items: center; gap: 12px;
+      background: rgba(0,194,168,.1);
+      border: 1px solid rgba(0,194,168,.3);
+      color: var(--teal);
+    }
+    #status.done {
+      display: block;
+      background: rgba(0,194,168,.1);
+      border: 1px solid rgba(0,194,168,.3);
+      color: var(--teal);
+    }
+    #status.error {
+      display: block;
+      background: rgba(255,77,109,.1);
+      border: 1px solid rgba(255,77,109,.3);
+      color: var(--red);
+    }
+    .spinner {
+      width: 18px; height: 18px;
+      border: 2px solid rgba(0,194,168,.3);
+      border-top-color: var(--teal);
+      border-radius: 50%;
+      animation: spin .7s linear infinite;
+      flex-shrink: 0;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+
+    footer {
+      margin-top: 28px;
+      text-align: center;
+      font-family: 'DM Mono', monospace;
+      font-size: 11px;
+      color: var(--muted);
+      letter-spacing: 1px;
+    }
+    footer a { color: var(--muted); }
+
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+
+  <!-- LOGIN -->
+  <div class="container narrow" id="login-view">
+    <header><div class="logo">Over<span>fills</span></div></header>
+    <form class="card" id="login-form" autocomplete="off">
+      <label class="label" for="pwd">Password</label>
+      <input type="password" id="pwd" inputmode="numeric" placeholder="Enter password" autofocus />
+      <div class="login-error" id="login-error"></div>
+      <button class="btn" type="submit">Enter</button>
+    </form>
+  </div>
+
+  <!-- APP -->
+  <div class="container hidden" id="app-view">
+    <header><div class="logo">Over<span>fills</span></div></header>
+
+    <div class="card">
+      <div id="drop-zone">
+        <input type="file" id="file-input" accept=".pdf,application/pdf" multiple />
+        <div class="drop-icon">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+            <polyline points="17 8 12 3 7 8"/>
+            <line x1="12" y1="3" x2="12" y2="15"/>
+          </svg>
+        </div>
+        <div class="drop-title">Drop PDF reports here</div>
+        <div class="drop-sub">or tap to browse &mdash; multiple files supported</div>
+      </div>
+
+      <div id="file-list"></div>
+
+      <button class="btn" id="process-btn" disabled>
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+          <polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/>
+        </svg>
+        Generate Excel
+      </button>
+
+      <div id="status"></div>
+    </div>
+
+    <footer>Files are read on this device and never uploaded &middot; <a href="#" id="logout">Log out</a></footer>
+  </div>
+
+  <script src="https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/exceljs@4.4.0/dist/exceljs.min.js"></script>
+  <script>
+    // ---------- Login (light lock: the password is stored only as a SHA-256 hash) ----------
+    const PASSWORD_HASH = 'b419b8a90d83d1507e70059aa8927dcff3c1b737c8ba5993d89b8939110b97f7';
+    const AUTH_KEY = 'overfills-auth';
+
+    const loginView = document.getElementById('login-view');
+    const appView   = document.getElementById('app-view');
+
+    async function sha256(text) {
+      const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+      return [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, '0')).join('');
+    }
+    function store(op, key, val) {
+      try {
+        if (op === 'get') return sessionStorage.getItem(key);
+        if (op === 'set') sessionStorage.setItem(key, val);
+        if (op === 'del') sessionStorage.removeItem(key);
+      } catch (e) { return null; }
+    }
+    function showApp() { loginView.classList.add('hidden'); appView.classList.remove('hidden'); }
+    function showLogin() { appView.classList.add('hidden'); loginView.classList.remove('hidden'); }
+
+    if (store('get', AUTH_KEY) === PASSWORD_HASH) showApp();
+
+    document.getElementById('login-form').addEventListener('submit', async e => {
+      e.preventDefault();
+      const pwd = document.getElementById('pwd');
+      const h = await sha256(pwd.value);
+      if (h === PASSWORD_HASH) {
+        store('set', AUTH_KEY, h);
+        document.getElementById('login-error').textContent = '';
+        showApp();
+      } else {
+        document.getElementById('login-error').textContent = 'Incorrect password';
+        pwd.value = '';
+      }
+    });
+    document.getElementById('logout').addEventListener('click', e => {
+      e.preventDefault();
+      store('del', AUTH_KEY);
+      showLogin();
+    });
+
+    // ---------- File picking ----------
+    const dropZone   = document.getElementById('drop-zone');
+    const fileInput  = document.getElementById('file-input');
+    const fileList   = document.getElementById('file-list');
+    const processBtn = document.getElementById('process-btn');
+    const status     = document.getElementById('status');
+
+    let files = [];      // File objects
+    let states = {};     // filename -> {text, cls}
+    let busy = false;
+
+    function esc(s) {
+      return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    }
+
+    function renderFiles() {
+      fileList.innerHTML = '';
+      files.forEach((f, i) => {
+        const st = states[f.name];
+        const item = document.createElement('div');
+        item.className = 'file-item';
+        item.innerHTML = `
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
+            <polyline points="14 2 14 8 20 8"/>
+          </svg>
+          <span class="file-name">${esc(f.name)}</span>
+          ${st ? `<span class="file-state ${st.cls}">${esc(st.text)}</span>` : ''}
+          <button class="remove-btn" data-index="${i}" title="Remove" ${busy ? 'disabled' : ''}>
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+              <line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>
+            </svg>
+          </button>`;
+        fileList.appendChild(item);
+      });
+      fileList.querySelectorAll('.remove-btn').forEach(btn => {
+        btn.addEventListener('click', () => {
+          if (busy) return;
+          files.splice(+btn.dataset.index, 1);
+          renderFiles();
+        });
+      });
+      processBtn.disabled = busy || files.length === 0;
+    }
+
+    function addFiles(newFiles) {
+      if (busy) return;
+      const existing = new Set(files.map(f => f.name));
+      [...newFiles].forEach(f => {
+        if (f.name.toLowerCase().endsWith('.pdf') && !existing.has(f.name)) {
+          files.push(f);
+          existing.add(f.name);
+        }
+      });
+      states = {};
+      renderFiles();
+    }
+
+    fileInput.addEventListener('change', e => { addFiles(e.target.files); fileInput.value = ''; });
+    dropZone.addEventListener('dragover', e => { e.preventDefault(); dropZone.classList.add('dragover'); });
+    dropZone.addEventListener('dragleave', () => dropZone.classList.remove('dragover'));
+    dropZone.addEventListener('drop', e => {
+      e.preventDefault();
+      dropZone.classList.remove('dragover');
+      addFiles(e.dataTransfer.files);
+    });
+
+    // ---------- PDF -> image -> text ----------
+    pdfjsLib.GlobalWorkerOptions.workerSrc =
+      'https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.worker.min.js';
+
+    let ocrWorker = null;
+    async function getWorker() {
+      if (!ocrWorker) ocrWorker = await Tesseract.createWorker('eng');
+      return ocrWorker;
+    }
+
+    async function renderFirstPage(file) {
+      const data = new Uint8Array(await file.arrayBuffer());
+      const pdf = await pdfjsLib.getDocument({ data }).promise;
+      const page = await pdf.getPage(1);
+      // ~200 DPI, same as the old server version (pdf2image default)
+      const viewport = page.getViewport({ scale: 200 / 72 });
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.ceil(viewport.width);
+      canvas.height = Math.ceil(viewport.height);
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      await page.render({ canvasContext: ctx, viewport }).promise;
+      pdf.destroy();
+      return canvas;
+    }
+
+    function extractValues(text) {
+      let cupsGood = null, cupsMean = null, recipe = null, m;
+
+      m = text.match(/Cups\s*\(good\)\s*[:\-]?\s*(\d+)/);
+      if (m) cupsGood = parseInt(m[1], 10);
+
+      m = text.match(/Cups\s*\(mean value\)\s*[:\-]?\s*([\d.,]+)/);
+      if (m) {
+        const v = Number(m[1].replace(/,/g, '.'));
+        if (!Number.isNaN(v)) cupsMean = v;
+      }
+
+      m = text.match(/Recip[ie]{1,2}\s*[:\-]?\s*(.+)/i);
+      if (m) recipe = m[1].trim();
+
+      return { cupsGood, cupsMean, recipe };
+    }
+
+    // ---------- Excel ----------
+    async function buildExcel(rows) {
+      const wb = new ExcelJS.Workbook();
+      wb.calcProperties.fullCalcOnLoad = true;
+      const ws = wb.addWorksheet('Production Summary');
+
+      const headers = ['File Name', 'Recipe', 'Cups (Good)', 'Cups Mean Value (gr)', 'Total Weight (gr)'];
+      const navyFill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1F4E79' } };
+      const altFill  = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFD6E4F0' } };
+      const headerFont = { bold: true, color: { argb: 'FFFFFFFF' }, name: 'Calibri', size: 11 };
+      const rowFont = { name: 'Calibri', size: 11 };
+
+      headers.forEach((h, i) => {
+        const c = ws.getCell(1, i + 1);
+        c.value = h; c.font = headerFont; c.fill = navyFill;
+        c.alignment = { horizontal: 'center' };
+      });
+
+      let r = 2;
+      for (const row of rows) {
+        const vals = [row.filename, row.recipe || '', row.cupsGood, row.cupsMean];
+        vals.forEach((v, i) => {
+          const c = ws.getCell(r, i + 1);
+          c.value = v; c.font = rowFont;
+          if (r % 2 === 0) c.fill = altFill;
+          c.alignment = { horizontal: i <= 1 ? 'left' : 'center' };
+        });
+        const e = ws.getCell(r, 5);
+        e.value = { formula: `C${r}*D${r}`, result: row.cupsGood * row.cupsMean };
+        e.font = rowFont;
+        if (r % 2 === 0) e.fill = altFill;
+        e.alignment = { horizontal: 'center' };
+        r++;
+      }
+
+      const last = r - 1;
+      const totalRow = r + 1;
+      const lab = ws.getCell(totalRow, 1);
+      lab.value = 'Weighted Average Mean Value';
+      lab.font = headerFont; lab.fill = navyFill; lab.alignment = { horizontal: 'left' };
+      [2, 3, 4].forEach(col => { const c = ws.getCell(totalRow, col); c.value = ''; c.fill = navyFill; });
+
+      const sumW = rows.reduce((s, x) => s + x.cupsGood * x.cupsMean, 0);
+      const sumC = rows.reduce((s, x) => s + x.cupsGood, 0);
+      const avg = ws.getCell(totalRow, 5);
+      avg.value = { formula: `SUM(E2:E${last})/SUM(C2:C${last})`, result: sumC ? sumW / sumC : 0 };
+      avg.font = { bold: true, name: 'Calibri', size: 11 };
+      avg.fill = altFill;
+      avg.alignment = { horizontal: 'center' };
+
+      ws.getColumn(1).width = 40;
+      ws.getColumn(2).width = 30;
+      ws.getColumn(3).width = 18;
+      ws.getColumn(4).width = 22;
+      ws.getColumn(5).width = 22;
+
+      const buf = await wb.xlsx.writeBuffer();
+      return new Blob([buf], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+    }
+
+    function stamp() {
+      const d = new Date(), p = n => String(n).padStart(2, '0');
+      return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}_${p(d.getHours())}-${p(d.getMinutes())}`;
+    }
+
+    function setStatus(cls, html) { status.className = cls; status.innerHTML = html; }
+
+    // ---------- Main ----------
+    processBtn.addEventListener('click', async () => {
+      if (!files.length || busy) return;
+      busy = true;
+      states = {};
+      renderFiles();
+
+      const rows = [], skipped = [];
+      try {
+        setStatus('processing', '<div class="spinner"></div> Loading text reader (first time only)…');
+        const worker = await getWorker();
+
+        for (let i = 0; i < files.length; i++) {
+          const f = files[i];
+          setStatus('processing', `<div class="spinner"></div> Reading ${i + 1} of ${files.length}: ${esc(f.name)}`);
+          states[f.name] = { text: 'reading…', cls: '' };
+          renderFiles();
+          try {
+            const canvas = await renderFirstPage(f);
+            const { data } = await worker.recognize(canvas);
+            const v = extractValues(data.text || '');
+            if (!v.cupsGood || !v.cupsMean) {
+              skipped.push(f.name);
+              states[f.name] = { text: 'values not found', cls: 'bad' };
+              console.log('OCR text for', f.name, '\n', data.text);
+            } else {
+              rows.push({ filename: f.name, ...v });
+              states[f.name] = { text: '✓', cls: 'ok' };
+            }
+          } catch (err) {
+            console.error(f.name, err);
+            skipped.push(f.name);
+            states[f.name] = { text: 'could not read', cls: 'bad' };
+          }
+          renderFiles();
+        }
+
+        if (!rows.length) throw new Error('No valid data found in the uploaded PDFs.');
+
+        const blob = await buildExcel(rows);
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url; a.download = `Overfills_${stamp()}.xlsx`;
+        document.body.appendChild(a); a.click(); a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 10000);
+
+        let msg = `✓ Excel created from ${rows.length} file${rows.length === 1 ? '' : 's'}.`;
+        if (skipped.length) msg += `\nSkipped ${skipped.length}: ${skipped.map(esc).join(', ')}`;
+        setStatus('done', msg);
+      } catch (err) {
+        setStatus('error', '⚠ ' + esc(err.message || err));
+      } finally {
+        busy = false;
+        renderFiles();
+      }
+    });
+  </script>
+</body>
+</html>
