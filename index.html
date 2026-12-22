@@ -701,16 +701,32 @@
       }
     }
 
+    // Machine 2713 rule: the mean weight is 4 digits before the comma (e.g. 1003,07),
+    // except values starting with 9, which are 3 digits (e.g. 992,58).
+    // Used to put a dropped or misplaced decimal point back in the right place.
+    function isMachine2713(text) { return /-\s*2713(?!\d)/.test(text || ''); }
+    function apply2713Rule(mean) {
+      if (mean === null || mean === undefined) return { mean, adjusted: false };
+      const digits = String(mean).replace('.', '');
+      let fixed = mean;
+      if (digits.startsWith('9')) {
+        if (Number.isInteger(mean) && digits.length > 3) fixed = Number(digits.slice(0, 3) + '.' + digits.slice(3));
+      } else if (digits.length >= 4) {
+        fixed = Number(digits.slice(0, 4) + '.' + digits.slice(4));
+      }
+      return { mean: fixed, adjusted: fixed !== mean };
+    }
+
     async function analyse(file) {
       const { pdf, page } = await openFirstPage(file);
       try {
-        let values = null, source = 'ocr';
+        let values = null, source = 'ocr', allText = '';
         let seals = new Array(LANES).fill(null), tu2 = new Array(LANES).fill(null);
 
         const tl = await readTextLayer(page);
         if (tl && /Cups/i.test(tl.text)) {
           values = extractValues(tl.text);
-          seals = tl.seals; tu2 = tl.tu2;
+          seals = tl.seals; tu2 = tl.tu2; allText = tl.text;
           source = 'text';
         }
 
@@ -720,6 +736,7 @@
           const canvas = await renderPage(page);
           const r = await (await getWorker()).recognize(canvas);
           const words = r.data.words || [];
+          allText += '\n' + (r.data.text || '');
           if (!values || !values.cupsGood || !values.cupsMean) {
             source = 'ocr';
             values = extractValues(r.data.text || '');
@@ -736,9 +753,14 @@
             if (cols && cols.tu2) tu2 = tu2.map((x, i) => x ?? cols.tu2[i]);
           }
         }
+        let meanAdjusted = false;
+        if (isMachine2713(allText) || isMachine2713(file.name)) {
+          const r2 = apply2713Rule(values.cupsMean);
+          values.cupsMean = r2.mean; meanAdjusted = r2.adjusted;
+        }
         // mean weights normally have decimals; a whole number from a scan is probably misread
         const meanCheck = source === 'ocr' && values.cupsMean !== null && Number.isInteger(values.cupsMean);
-        return { ...values, seals, tu2, source, meanCheck };
+        return { ...values, seals, tu2, source, meanCheck, meanAdjusted };
       } finally {
         pdf.destroy();
       }
@@ -847,6 +869,7 @@
               const notes = [];
               if (missing) notes.push(`${missing} lane value${missing > 1 ? 's' : ''} unread`);
               if (v.meanCheck) notes.push('check mean');
+              if (v.meanAdjusted) notes.push('mean fixed by 2713 rule');
               states[f.name] = notes.length
                 ? { text: `✓ (${notes.join(', ')})`, cls: 'bad' }
                 : { text: '✓', cls: 'ok' };
