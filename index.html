@@ -395,7 +395,7 @@
     pdfjsLib.GlobalWorkerOptions.workerSrc =
       'https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.worker.min.js';
 
-    const LANES = 8;
+    const LANES = 8;            // most lanes any report has (2859 reports have 6)
 
     let ocrWorker = null;
     async function getWorker() {
@@ -474,7 +474,8 @@
         if (nums.length >= 1) seals[+m[1] - 1] = nums[0];
         if (nums.length >= 4) tu2[+m[1] - 1] = nums[3];
       }
-      return { text, seals, tu2 };
+      const lanes = lines.filter(l => /^Lane\s*[1-8]\b/i.test(l.items.map(i => i.s).join(' '))).length;
+      return { text, seals, tu2, lanes };
     }
 
     // ---- Route 2: scanned/image PDFs — find the table grid and read each cell ----
@@ -506,6 +507,14 @@
       }
       return v;
     }
+    // share of the middle rows that have ink in the middle columns (0 = empty centre like "0")
+    function centreInk(get, x0, y0, bw, bh) {
+      const xa = x0 + Math.floor(bw * 0.38), xb = x0 + Math.ceil(bw * 0.62);
+      const ya = y0 + Math.floor(bh * 0.3), yb = y0 + Math.ceil(bh * 0.7);
+      let rows = 0, inked = 0;
+      for (let y = ya; y < yb; y++) { rows++; for (let x = xa; x < xb; x++) if (get(x, y)) { inked++; break; } }
+      return rows ? inked / rows : 0;
+    }
     let digitTemplates = null;
     function getTemplates() {
       if (digitTemplates) return digitTemplates;
@@ -524,7 +533,7 @@
         }
         if (maxX < 0) continue;
         const bw = maxX - minX + 1, bh = maxY - minY + 1;
-        digitTemplates.push({ d, aspect: bw / bh, v: glyphVector(get, minX, minY, bw, bh) });
+        digitTemplates.push({ d, aspect: bw / bh, v: glyphVector(get, minX, minY, bw, bh), ci: centreInk(get, minX, minY, bw, bh) });
       }
       // extra hand-drawn "1" shapes (plain sans-serif 1, with and without a base), since fonts differ by device
       for (const [stemW, flag, base] of [[0.45, 0.6, false], [0.55, 0.5, false], [0.4, 0.7, false], [0.45, 0.6, true]]) {
@@ -543,17 +552,18 @@
           if (xx < minX) minX = xx; if (xx > maxX) maxX = xx; if (yy < minY) minY = yy; if (yy > maxY) maxY = yy;
         }
         const bw = maxX - minX + 1, bh = maxY - minY + 1;
-        digitTemplates.push({ d: 1, aspect: bw / bh, v: glyphVector(get, minX, minY, bw, bh) });
+        digitTemplates.push({ d: 1, aspect: bw / bh, v: glyphVector(get, minX, minY, bw, bh), ci: centreInk(get, minX, minY, bw, bh) });
       }
       return digitTemplates;
     }
     function matchDigit(get, x0, y0, bw, bh) {
-      const v = glyphVector(get, x0, y0, bw, bh), aspect = bw / bh;
+      const v = glyphVector(get, x0, y0, bw, bh), aspect = bw / bh, ci = centreInk(get, x0, y0, bw, bh);
       let best = null, bestD = Infinity;
       for (const t of getTemplates()) {
         let dist = 0;
         for (let i = 0; i < v.length; i++) { const e = v[i] - t.v[i]; dist += e * e; }
         dist += 250 * (aspect - t.aspect) ** 2;
+        dist += 30 * (ci - t.ci) ** 2;
         if (dist < bestD) { bestD = dist; best = t.d; }
       }
       return best;
@@ -583,7 +593,7 @@
       const tall = comps.filter(c => c.btm - c.t + 1 >= bh * 0.5).sort((p, q) => p.a - q.a);
       for (const c of comps) if (!tall.includes(c)) {
         const host = tall.find(t => c.a >= t.a - 2 && c.b <= t.b + 2);
-        if (host) { host.extra = (host.extra || []).concat(c.id); host.t = Math.min(host.t, c.t); host.btm = Math.max(host.btm, c.btm); }
+        if (host) { host.extra = (host.extra || []).concat(c.id); host.t = Math.min(host.t, c.t); host.btm = Math.max(host.btm, c.btm); host.a = Math.min(host.a, c.a); host.b = Math.max(host.b, c.b); }
       }
       // a small blob sitting on the bottom line between digits is a decimal point
       const dots = comps.filter(c => !tall.includes(c) && !tall.some(t => (t.extra || []).includes(c.id))
@@ -594,7 +604,21 @@
       for (const c of seq) {
         if (c.dot) { if (out && !out.includes('.')) out += '.'; continue; }
         const ids = new Set([c.id, ...(c.extra || [])]);
-        const get = (x, y) => ids.has(label[(y) * bw + x]) ? 1 : 0;
+        const gw = c.b - c.a + 1, gh = c.btm - c.t + 1;
+        const on = (x, y) => x >= 0 && y >= 0 && x < bw && y < bh && ids.has(label[y * bw + x]);
+        // close 1px gaps in strokes (low-quality images) without making the strokes thicker:
+        // grow by 1px, then shrink by 1px
+        let get = (x, y) => on(x, y) ? 1 : 0;
+        if (gh >= 14) {
+          const P = 2, W2 = gw + 2 * P, H2 = gh + 2 * P, grown = new Uint8Array(W2 * H2), closed = new Uint8Array(W2 * H2);
+          const src = (x, y) => on(c.a - P + x, c.t - P + y);
+          for (let y = 0; y < H2; y++) for (let x = 0; x < W2; x++)
+            grown[y * W2 + x] = (src(x, y) || src(x - 1, y) || src(x + 1, y) || src(x, y - 1) || src(x, y + 1)) ? 1 : 0;
+          const g = (x, y) => x < 0 || y < 0 || x >= W2 || y >= H2 ? 0 : grown[y * W2 + x];
+          for (let y = 0; y < H2; y++) for (let x = 0; x < W2; x++)
+            closed[y * W2 + x] = (g(x, y) && g(x - 1, y) && g(x + 1, y) && g(x, y - 1) && g(x, y + 1)) ? 1 : 0;
+          get = (x, y) => { const xx = x - c.a + P, yy = y - c.t + P; return (xx >= 0 && yy >= 0 && xx < W2 && yy < H2 && closed[yy * W2 + xx]) || on(x, y) ? 1 : 0; };
+        }
         out += matchDigit(get, c.a, c.t, c.b - c.a + 1, c.btm - c.t + 1);
       }
       out = out.replace(/\.$/, '');
@@ -663,7 +687,7 @@
       if (vLines.length < 3) return null;
       // Columns between grid lines: [Lane label] [Sealing] [TU1] [TO1] [TU2] [TO2]
       const seals = readColumn(1), tu2 = vLines.length >= 6 ? readColumn(4) : null;
-      return { seals, tu2 };
+      return { seals, tu2, lanes: seals ? seals.count : 0 };
 
       function readColumn(k) {
       const xa = vLines[k].b + 4, xb = vLines[k + 1].a - 4;
@@ -679,12 +703,19 @@
         const top = hLines[i].b + 1, bot = hLines[i + 1].a - 1;
         if (bot - top >= 12) cells.push({ top, bot });
       }
-      // keep cells of a normal row height (drops slivers between the table and page lines)
-      const hs = cells.map(c => c.bot - c.top).sort((a, b) => a - b);
-      const med = hs[Math.floor(hs.length / 2)] || 0;
-      const rowCells = cells.filter(c => { const ht = c.bot - c.top; return ht > med * 0.7 && ht < med * 1.4; });
-      if (rowCells.length < LANES) return null;
-      const laneCells = rowCells.slice(-LANES);   // the cells above are the header
+      // a real table cell has grid lines on both sides (this drops the "Error Lids" box,
+      // the "Checkweigher" banner and gaps between the table and the page lines)
+      const hasLine = (vl, top, bot) => {
+        let rowsWithInk = 0;
+        for (let y = top; y <= bot; y++) {
+          let ink = 0; for (let x = vl.a; x <= vl.b; x++) ink += dark[y * w + x];
+          if (ink) rowsWithInk++;
+        }
+        return rowsWithInk >= (bot - top + 1) * 0.8;
+      };
+      const rowCells = cells.filter(c => hasLine(vLines[k], c.top, c.bot) && hasLine(vLines[k + 1], c.top, c.bot));
+      if (rowCells.length < 2) return null;
+      const laneCells = rowCells.slice(1, 1 + LANES);   // the first one is the column header
 
       const vals = [];
       for (const cell of laneCells) {
@@ -697,6 +728,8 @@
         if (ink < 8) { vals.push(null); continue; }
         vals.push(readNumber(dark, w, minX, minY, maxX, maxY));
       }
+      while (vals.length < LANES) vals.push(null);
+      vals.count = laneCells.length;
       return vals;
       }
     }
@@ -717,33 +750,36 @@
       return { mean: fixed, adjusted: fixed !== mean };
     }
 
+    function isMachine2859(text) { return /-\s*2859(?!\d)/.test(text || ''); }
+
     async function analyse(file) {
       const { pdf, page } = await openFirstPage(file);
       try {
-        let values = null, source = 'ocr', allText = '';
+        let values = null, source = 'ocr', allText = '', laneCount = 0;
         let seals = new Array(LANES).fill(null), tu2 = new Array(LANES).fill(null);
+        const missingValue = v => !v || v.cupsGood == null || v.cupsMean == null;   // a mean of 0.00 is a real value
 
         const tl = await readTextLayer(page);
         if (tl && /Cups/i.test(tl.text)) {
           values = extractValues(tl.text);
-          seals = tl.seals; tu2 = tl.tu2; allText = tl.text;
+          seals = tl.seals; tu2 = tl.tu2; allText = tl.text; laneCount = tl.lanes;
           source = 'text';
         }
 
-        const lanesMissing = () => seals.some(x => x === null) || tu2.some(x => x === null);
-        const needOCR = !values || !values.cupsGood || !values.cupsMean || lanesMissing();
-        if (needOCR) {
+        const lanesMissing = () => !laneCount
+          || seals.slice(0, laneCount).some(x => x === null) || tu2.slice(0, laneCount).some(x => x === null);
+        if (missingValue(values) || lanesMissing()) {
           const canvas = await renderPage(page);
           const r = await (await getWorker()).recognize(canvas);
           const words = r.data.words || [];
           allText += '\n' + (r.data.text || '');
-          if (!values || !values.cupsGood || !values.cupsMean) {
+          if (missingValue(values)) {
             source = 'ocr';
             values = extractValues(r.data.text || '');
             const shapeMean = readMeanByShape(canvas, words);
             const hasDot = v => v !== null && !Number.isInteger(v);
             if (hasDot(shapeMean)) values.cupsMean = shapeMean;           // best: shape reading with its decimal
-            else if (!hasDot(values.cupsMean) && shapeMean !== null) values.cupsMean = shapeMean;
+            else if (values.cupsMean == null) values.cupsMean = shapeMean;
             console.log('OCR text for', file.name, '\n', r.data.text);
           }
           if (lanesMissing()) {
@@ -751,33 +787,40 @@
             const cols = readLaneColumnsOCR(canvas, ec ? ec.bbox.y1 : canvas.height * 0.35);
             if (cols && cols.seals) seals = seals.map((x, i) => x ?? cols.seals[i]);
             if (cols && cols.tu2) tu2 = tu2.map((x, i) => x ?? cols.tu2[i]);
+            if (cols && cols.lanes > laneCount) laneCount = cols.lanes;
           }
         }
+        const is2859 = isMachine2859(allText) || isMachine2859(file.name);
+        if (is2859) laneCount = 6;
+        if (!laneCount) laneCount = LANES;
+        // lanes a report doesn't have stay empty
+        for (let i = laneCount; i < LANES; i++) { seals[i] = undefined; tu2[i] = undefined; }
+
         let meanAdjusted = false;
         if (isMachine2713(allText) || isMachine2713(file.name)) {
           const r2 = apply2713Rule(values.cupsMean);
           values.cupsMean = r2.mean; meanAdjusted = r2.adjusted;
         }
         // mean weights normally have decimals; a whole number from a scan is probably misread
-        const meanCheck = source === 'ocr' && values.cupsMean !== null && Number.isInteger(values.cupsMean);
-        return { ...values, seals, tu2, source, meanCheck, meanAdjusted };
+        const meanCheck = source === 'ocr' && values.cupsMean !== null && values.cupsMean !== 0 && Number.isInteger(values.cupsMean);
+        return { ...values, seals, tu2, source, meanCheck, meanAdjusted, laneCount, is2859 };
       } finally {
         pdf.destroy();
       }
     }
 
     // ---------- Excel ----------
-    async function buildExcel(rows) {
+    async function buildExcel(rows, NL = LANES) {   // NL = lanes in this sheet
       const wb = new ExcelJS.Workbook();
       wb.calcProperties.fullCalcOnLoad = true;
       const ws = wb.addWorksheet('Production Summary');
 
       // Layout: A File | B Recipe | C Cups good | D Mean | E Total weight | F–M Seal L1–8 | N–U TU2 L1–8
       const col = n => { let s = ''; while (n > 0) { const m = (n - 1) % 26; s = String.fromCharCode(65 + m) + s; n = Math.floor((n - 1) / 26); } return s; };
-      const sealHeaders = Array.from({ length: LANES }, (_, i) => `Seal Check L${i + 1}`);
-      const tu2Headers = Array.from({ length: LANES }, (_, i) => `TU2 L${i + 1}`);
+      const sealHeaders = Array.from({ length: NL }, (_, i) => `Seal Check L${i + 1}`);
+      const tu2Headers = Array.from({ length: NL }, (_, i) => `TU2 L${i + 1}`);
       const headers = ['File Name', 'Recipe', 'Cups (Good)', 'Cups Mean Value (gr)', 'Total Weight (gr)', ...sealHeaders, ...tu2Headers];
-      const WEIGHT_COL = 5, SEAL_FIRST = 6, SEAL_LAST = SEAL_FIRST + LANES - 1, TU2_FIRST = SEAL_LAST + 1, TU2_LAST = TU2_FIRST + LANES - 1;
+      const WEIGHT_COL = 5, SEAL_FIRST = 6, SEAL_LAST = SEAL_FIRST + NL - 1, TU2_FIRST = SEAL_LAST + 1, TU2_LAST = TU2_FIRST + NL - 1;
       const navyFill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1F4E79' } };
       const altFill  = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFD6E4F0' } };
       const warnFill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFFF2CC' } };
@@ -795,11 +838,12 @@
       for (const row of rows) {
         const cells = [
           [1, row.filename], [2, row.recipe || ''], [3, row.cupsGood], [4, row.cupsMean],
-          ...row.seals.map((v, i) => [SEAL_FIRST + i, v]),
-          ...row.tu2.map((v, i) => [TU2_FIRST + i, v]),
+          ...row.seals.slice(0, NL).map((v, i) => [SEAL_FIRST + i, v]),
+          ...row.tu2.slice(0, NL).map((v, i) => [TU2_FIRST + i, v]),
         ];
         for (const [ci, v] of cells) {
           const c = ws.getCell(r, ci);
+          if (v === undefined) { if (r % 2 === 0) c.fill = altFill; continue; }   // lane this report doesn't have
           c.value = v === null ? '?' : v;
           c.font = rowFont;
           if (v === null || (ci === 4 && row.meanCheck)) c.fill = warnFill;   // could not be read / needs a check
@@ -833,8 +877,8 @@
       const avgRow = last + 2;
       labelRow(avgRow, 'Weighted Average Mean Value', WEIGHT_COL - 1);
       const sumW = rows.reduce((t, x) => t + x.cupsGood * x.cupsMean, 0);
-      const sumC = rows.reduce((t, x) => t + x.cupsGood, 0);
-      totalCell(avgRow, WEIGHT_COL, `SUM(${col(WEIGHT_COL)}${first}:${col(WEIGHT_COL)}${last})/SUM(C${first}:C${last})`, sumC ? sumW / sumC : 0);
+      const sumC = rows.reduce((t, x) => t + (x.cupsMean > 0 ? x.cupsGood : 0), 0);
+      totalCell(avgRow, WEIGHT_COL, `IFERROR(SUM(${col(WEIGHT_COL)}${first}:${col(WEIGHT_COL)}${last})/SUMIF(D${first}:D${last},">0",C${first}:C${last}),0)`, sumC ? sumW / sumC : 0);
 
       // Row: total for each lane (seal check and TU2)
       const laneRow = avgRow + 1;
@@ -848,9 +892,9 @@
       let sealAll = 0, tu2All = 0;
       for (let ci = SEAL_FIRST; ci <= SEAL_LAST; ci++) sealAll += sumOf(ci);
       for (let ci = TU2_FIRST; ci <= TU2_LAST; ci++) tu2All += sumOf(ci);
-      labelRow(sealTotRow, 'Total Seal Check (all 8 lanes)', WEIGHT_COL);
+      labelRow(sealTotRow, `Total Seal Check (all ${NL} lanes)`, WEIGHT_COL);
       totalCell(sealTotRow, SEAL_FIRST, `SUM(${col(SEAL_FIRST)}${laneRow}:${col(SEAL_LAST)}${laneRow})`, sealAll);
-      labelRow(tu2TotRow, 'Total TU2 (all 8 lanes)', WEIGHT_COL);
+      labelRow(tu2TotRow, `Total TU2 (all ${NL} lanes)`, WEIGHT_COL);
       totalCell(tu2TotRow, SEAL_FIRST, `SUM(${col(TU2_FIRST)}${laneRow}:${col(TU2_LAST)}${laneRow})`, tu2All);
 
       ws.getColumn(1).width = 40;
@@ -880,6 +924,7 @@
       renderFiles();
 
       const rows = [], skipped = [];
+      let sheetLanes = LANES;
       try {
         setStatus('processing', '<div class="spinner"></div> Loading text reader (first time only)…');
         await getWorker();
@@ -891,16 +936,19 @@
           renderFiles();
           try {
             const v = await analyse(f);
-            if (!v.cupsGood || !v.cupsMean) {
+            if (i === 0 && v.is2859) sheetLanes = 6;   // first report decides the sheet's lanes
+            if (v.cupsGood == null || v.cupsMean == null) {
               skipped.push(f.name);
               states[f.name] = { text: 'values not found', cls: 'bad' };
             } else {
               rows.push({ filename: f.name, ...v });
-              const missing = v.seals.filter(x => x === null).length + v.tu2.filter(x => x === null).length;
+              const shown = Math.min(v.laneCount, sheetLanes);
+              const missing = v.seals.slice(0, shown).filter(x => x === null).length + v.tu2.slice(0, shown).filter(x => x === null).length;
               const notes = [];
               if (missing) notes.push(`${missing} lane value${missing > 1 ? 's' : ''} unread`);
               if (v.meanCheck) notes.push('check mean');
               if (v.meanAdjusted) notes.push('mean fixed by 2713 rule');
+              if (v.laneCount > sheetLanes) notes.push(`lanes ${sheetLanes + 1}–${v.laneCount} not in a ${sheetLanes}-lane sheet`);
               states[f.name] = notes.length
                 ? { text: `✓ (${notes.join(', ')})`, cls: 'bad' }
                 : { text: '✓', cls: 'ok' };
@@ -915,7 +963,7 @@
 
         if (!rows.length) throw new Error('No valid data found in the uploaded PDFs.');
 
-        const blob = await buildExcel(rows);
+        const blob = await buildExcel(rows, sheetLanes);
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
         a.href = url; a.download = `Overfills_${stamp()}.xlsx`;
