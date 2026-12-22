@@ -464,14 +464,17 @@
       lines.forEach(l => l.items.sort((a, b) => a.x - b.x));
       const text = lines.map(l => l.items.map(i => i.s).join(' ')).join('\n');
 
-      // Sealing column: the first number to the right of "Lane N" on the same row
-      const seals = new Array(LANES).fill(null);
+      // Lane rows read: Lane N | Sealing | TU1 | TO1 | TU2 | TO2
+      const seals = new Array(LANES).fill(null), tu2 = new Array(LANES).fill(null);
       for (const l of lines) {
         const joined = l.items.map(i => i.s).join(' ');
-        const m = joined.match(/^Lane\s*([1-8])\s+(\d+)/i);
-        if (m) seals[+m[1] - 1] = parseInt(m[2], 10);
+        const m = joined.match(/^Lane\s*([1-8])\s+(.*)$/i);
+        if (!m) continue;
+        const nums = (m[2].match(/\d+/g) || []).map(Number);
+        if (nums.length >= 1) seals[+m[1] - 1] = nums[0];
+        if (nums.length >= 4) tu2[+m[1] - 1] = nums[3];
       }
-      return { text, seals };
+      return { text, seals, tu2 };
     }
 
     // ---- Route 2: scanned/image PDFs — find the table grid and read each cell ----
@@ -584,7 +587,7 @@
       }
       // a small blob sitting on the bottom line between digits is a decimal point
       const dots = comps.filter(c => !tall.includes(c) && !tall.some(t => (t.extra || []).includes(c.id))
-        && (c.btm - c.t + 1) < bh * 0.3 && (c.b - c.a + 1) < bh * 0.3 && c.btm >= bh * 0.7)
+        && (c.btm - c.t + 1) < bh * 0.4 && (c.b - c.a + 1) < bh * 0.4 && c.btm >= bh * 0.65)
         .map(c => ({ ...c, dot: true }));
       const seq = [...tall, ...dots].sort((p, q) => p.a - q.a);
       let out = '';
@@ -614,19 +617,30 @@
       return readNumber(dark, w, minX, minY, maxX, maxY);
     }
 
-    // On image PDFs, re-check the mean weight with the digit matcher (OCR often drops the decimal point)
-    function recheckMean(canvas, words) {
-      for (let i = 0; i < words.length - 1; i++) {
-        if (!/^value[\)\}\]]?:?$/i.test(words[i].text) || !/mean/i.test(words[i - 1]?.text || '')) continue;
-        const nxt = words[i + 1];
-        if (!/^[\d.,]+$/.test(nxt.text)) return null;
-        const v = readNumberInBox(canvas, nxt.bbox);
-        return (v !== null && String(v).includes('.')) ? v : null;
+    // On image PDFs, read the mean weight with the digit matcher (it keeps the decimal point)
+    function readMeanByShape(canvas, words) {
+      for (let i = 1; i < words.length - 1; i++) {
+        if (!/^value/i.test(words[i].text) || !/mean/i.test(words[i - 1].text)) continue;
+        const lab = words[i].bbox;
+        const sameLine = w => w.bbox.y0 < lab.y1 && w.bbox.y1 > lab.y0;
+        const after = words.slice(i + 1).filter(sameLine).sort((p, q) => p.bbox.x0 - q.bbox.x0);
+        if (!after.length) return null;
+        // the number ends where the unit ("gr") starts
+        const unit = after.find(w => /^[a-z]+$/i.test(w.text));
+        const numWords = after.filter(w => !unit || w.bbox.x0 < unit.bbox.x0);
+        if (!numWords.length) return null;
+        const first = numWords[0].bbox;
+        let x1 = Math.max(...numWords.map(w => w.bbox.x1));
+        if (/[a-z]/i.test(numWords[numWords.length - 1].text)) return null;   // number and unit stuck together
+        if (unit) x1 = Math.min(unit.bbox.x0 - 2, x1 + 6);
+        const y0 = Math.min(lab.y0, ...numWords.map(w => w.bbox.y0)) - 2;
+        const y1 = Math.max(lab.y1, ...numWords.map(w => w.bbox.y1)) + 2;
+        return readNumberInBox(canvas, { x0: Math.max(lab.x1 + 2, first.x0 - 4), y0, x1, y1 });
       }
       return null;
     }
 
-    function readSealColumnOCR(canvas, startY) {
+    function readLaneColumnsOCR(canvas, startY) {
       const W = canvas.width, H = canvas.height;
       const y0 = Math.max(0, Math.min(H - 10, Math.round(startY)));
       const xMax = Math.round(W * 0.65);   // the table sits on the left of the page
@@ -647,9 +661,12 @@
       if (maxCol < 50) return null;
       const vLines = findGroups(colCount.map(c => c > maxCol * 0.5));
       if (vLines.length < 3) return null;
+      // Columns between grid lines: [Lane label] [Sealing] [TU1] [TO1] [TU2] [TO2]
+      const seals = readColumn(1), tu2 = vLines.length >= 6 ? readColumn(4) : null;
+      return { seals, tu2 };
 
-      // Sealing column = between the 2nd and 3rd vertical line (after the "Lane" label boxes)
-      const xa = vLines[1].b + 4, xb = vLines[2].a - 4;
+      function readColumn(k) {
+      const xa = vLines[k].b + 4, xb = vLines[k + 1].a - 4;
       if (xb - xa < 10) return null;
       const stripW = xb - xa;
 
@@ -669,7 +686,7 @@
       if (rowCells.length < LANES) return null;
       const laneCells = rowCells.slice(-LANES);   // the cells above are the header
 
-      const seals = [];
+      const vals = [];
       for (const cell of laneCells) {
         const pad = 3, cx = xa + pad, cw = stripW - 2 * pad, cy = cell.top + pad, ch = cell.bot - cell.top - 2 * pad;
         // tight box around the ink in the cell
@@ -677,44 +694,51 @@
         for (let y = cy; y < cy + ch; y++) for (let x = cx; x < cx + cw; x++) if (dark[y * w + x]) {
           ink++; if (x < minX) minX = x; if (x > maxX) maxX = x; if (y < minY) minY = y; if (y > maxY) maxY = y;
         }
-        if (ink < 8) { seals.push(null); continue; }
-        seals.push(readNumber(dark, w, minX, minY, maxX, maxY));
-
+        if (ink < 8) { vals.push(null); continue; }
+        vals.push(readNumber(dark, w, minX, minY, maxX, maxY));
       }
-      return seals;
+      return vals;
+      }
     }
 
     async function analyse(file) {
       const { pdf, page } = await openFirstPage(file);
       try {
-        let values = null, seals = new Array(LANES).fill(null), source = 'ocr';
+        let values = null, source = 'ocr';
+        let seals = new Array(LANES).fill(null), tu2 = new Array(LANES).fill(null);
 
         const tl = await readTextLayer(page);
         if (tl && /Cups/i.test(tl.text)) {
           values = extractValues(tl.text);
-          seals = tl.seals;
+          seals = tl.seals; tu2 = tl.tu2;
           source = 'text';
         }
 
-        const needOCR = !values || !values.cupsGood || !values.cupsMean || seals.some(s => s === null);
+        const lanesMissing = () => seals.some(x => x === null) || tu2.some(x => x === null);
+        const needOCR = !values || !values.cupsGood || !values.cupsMean || lanesMissing();
         if (needOCR) {
           const canvas = await renderPage(page);
           const r = await (await getWorker()).recognize(canvas);
+          const words = r.data.words || [];
           if (!values || !values.cupsGood || !values.cupsMean) {
+            source = 'ocr';
             values = extractValues(r.data.text || '');
-            const m2 = recheckMean(canvas, r.data.words || []);
-            if (m2 !== null) values.cupsMean = m2;
+            const shapeMean = readMeanByShape(canvas, words);
+            const hasDot = v => v !== null && !Number.isInteger(v);
+            if (hasDot(shapeMean)) values.cupsMean = shapeMean;           // best: shape reading with its decimal
+            else if (!hasDot(values.cupsMean) && shapeMean !== null) values.cupsMean = shapeMean;
             console.log('OCR text for', file.name, '\n', r.data.text);
           }
-          if (seals.some(s => s === null)) {
-            const ec = (r.data.words || []).find(wd => /error\s*counter/i.test(wd.text));
-            const ocrSeals = readSealColumnOCR(canvas, ec ? ec.bbox.y1 : canvas.height * 0.35);
-            if (ocrSeals) seals = seals.map((s, i) => s ?? ocrSeals[i]);
+          if (lanesMissing()) {
+            const ec = words.find(wd => /error\s*counter/i.test(wd.text));
+            const cols = readLaneColumnsOCR(canvas, ec ? ec.bbox.y1 : canvas.height * 0.35);
+            if (cols && cols.seals) seals = seals.map((x, i) => x ?? cols.seals[i]);
+            if (cols && cols.tu2) tu2 = tu2.map((x, i) => x ?? cols.tu2[i]);
           }
         }
         // mean weights normally have decimals; a whole number from a scan is probably misread
         const meanCheck = source === 'ocr' && values.cupsMean !== null && Number.isInteger(values.cupsMean);
-        return { ...values, seals, source, meanCheck };
+        return { ...values, seals, tu2, source, meanCheck };
       } finally {
         pdf.destroy();
       }
@@ -727,8 +751,9 @@
       const ws = wb.addWorksheet('Production Summary');
 
       const sealHeaders = Array.from({ length: LANES }, (_, i) => `Seal Check L${i + 1}`);
-      const headers = ['File Name', 'Recipe', 'Cups (Good)', 'Cups Mean Value (gr)', ...sealHeaders, 'Total Weight (gr)'];
-      const TOTAL_COL = headers.length;                 // M
+      const tu2Headers = Array.from({ length: LANES }, (_, i) => `TU2 L${i + 1}`);
+      const headers = ['File Name', 'Recipe', 'Cups (Good)', 'Cups Mean Value (gr)', ...sealHeaders, ...tu2Headers, 'Total Weight (gr)'];
+      const TOTAL_COL = headers.length;                 // U
       const TOTAL_L = String.fromCharCode(64 + TOTAL_COL);
       const navyFill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1F4E79' } };
       const altFill  = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFD6E4F0' } };
@@ -744,7 +769,7 @@
 
       let r = 2;
       for (const row of rows) {
-        const vals = [row.filename, row.recipe || '', row.cupsGood, row.cupsMean, ...row.seals];
+        const vals = [row.filename, row.recipe || '', row.cupsGood, row.cupsMean, ...row.seals, ...row.tu2];
         vals.forEach((v, i) => {
           const c = ws.getCell(r, i + 1);
           c.value = v === null ? '?' : v;
@@ -780,7 +805,7 @@
       ws.getColumn(2).width = 30;
       ws.getColumn(3).width = 18;
       ws.getColumn(4).width = 22;
-      for (let col = 5; col < TOTAL_COL; col++) ws.getColumn(col).width = 15;
+      for (let col = 5; col < TOTAL_COL; col++) ws.getColumn(col).width = col < 5 + LANES ? 15 : 10;
       ws.getColumn(TOTAL_COL).width = 22;
 
       const buf = await wb.xlsx.writeBuffer();
@@ -818,9 +843,9 @@
               states[f.name] = { text: 'values not found', cls: 'bad' };
             } else {
               rows.push({ filename: f.name, ...v });
-              const missing = v.seals.filter(x => x === null).length;
+              const missing = v.seals.filter(x => x === null).length + v.tu2.filter(x => x === null).length;
               const notes = [];
-              if (missing) notes.push(`${missing} seal lane${missing > 1 ? 's' : ''} unread`);
+              if (missing) notes.push(`${missing} lane value${missing > 1 ? 's' : ''} unread`);
               if (v.meanCheck) notes.push('check mean');
               states[f.name] = notes.length
                 ? { text: `✓ (${notes.join(', ')})`, cls: 'bad' }
