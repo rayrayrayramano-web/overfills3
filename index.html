@@ -834,7 +834,6 @@
       const WEIGHT_COL = 5, SEAL_FIRST = 6, SEAL_LAST = SEAL_FIRST + NL - 1, TU2_FIRST = SEAL_LAST + 1, TU2_LAST = TU2_FIRST + NL - 1;
       const navyFill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1F4E79' } };
       const altFill  = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFD6E4F0' } };
-      const warnFill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFFF2CC' } };
       const headerFont = { bold: true, color: { argb: 'FFFFFFFF' }, name: 'Calibri', size: 11 };
       const rowFont = { name: 'Calibri', size: 11 };
       const boldFont = { bold: true, name: 'Calibri', size: 11 };
@@ -857,8 +856,7 @@
           if (v === undefined) { if (r % 2 === 0) c.fill = altFill; continue; }   // lane this report doesn't have
           c.value = v === null ? '?' : v;
           c.font = rowFont;
-          if (v === null || (ci === 4 && row.meanCheck)) c.fill = warnFill;   // could not be read / needs a check
-          else if (r % 2 === 0) c.fill = altFill;
+          if (r % 2 === 0) c.fill = altFill;
           c.alignment = { horizontal: ci <= 2 ? 'left' : 'center' };
         }
         const e = ws.getCell(r, WEIGHT_COL);
