@@ -395,36 +395,46 @@
     pdfjsLib.GlobalWorkerOptions.workerSrc =
       'https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.worker.min.js';
 
+    const LANES = 8;
+
     let ocrWorker = null;
     async function getWorker() {
       if (!ocrWorker) ocrWorker = await Tesseract.createWorker('eng');
       return ocrWorker;
     }
-
-    async function renderFirstPage(file) {
+    async function openFirstPage(file) {
       const data = new Uint8Array(await file.arrayBuffer());
       const pdf = await pdfjsLib.getDocument({ data }).promise;
       const page = await pdf.getPage(1);
+      return { pdf, page };
+    }
+
+    async function renderPage(page) {
       // ~200 DPI, same as the old server version (pdf2image default)
       const viewport = page.getViewport({ scale: 200 / 72 });
       const canvas = document.createElement('canvas');
       canvas.width = Math.ceil(viewport.width);
       canvas.height = Math.ceil(viewport.height);
-      const ctx = canvas.getContext('2d');
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
       ctx.fillStyle = '#ffffff';
       ctx.fillRect(0, 0, canvas.width, canvas.height);
       await page.render({ canvasContext: ctx, viewport }).promise;
-      pdf.destroy();
       return canvas;
+    }
+    // kept for compatibility with older test scripts
+    async function renderFirstPage(file) {
+      const { pdf, page } = await openFirstPage(file);
+      const c = await renderPage(page); pdf.destroy(); return c;
     }
 
     function extractValues(text) {
       let cupsGood = null, cupsMean = null, recipe = null, m;
+      const O = '[\\(\\{\\[]', C = '[\\)\\}\\]]';   // OCR sometimes reads ( as { or [
 
-      m = text.match(/Cups\s*\(good\)\s*[:\-]?\s*(\d+)/);
+      m = text.match(new RegExp(`Cups\\s*${O}\\s*good\\s*${C}\\s*[:\\-.]?\\s*(\\d+)`, 'i'));
       if (m) cupsGood = parseInt(m[1], 10);
 
-      m = text.match(/Cups\s*\(mean value\)\s*[:\-]?\s*([\d.,]+)/);
+      m = text.match(new RegExp(`Cups\\s*${O}\\s*mean\\s*value\\s*${C}\\s*[:\\-.]?\\s*([\\d.,]+)`, 'i'));
       if (m) {
         const v = Number(m[1].replace(/,/g, '.'));
         if (!Number.isNaN(v)) cupsMean = v;
@@ -436,15 +446,293 @@
       return { cupsGood, cupsMean, recipe };
     }
 
+    // ---- Route 1: PDFs that contain real text (exact, no OCR needed) ----
+    async function readTextLayer(page) {
+      const tc = await page.getTextContent();
+      const items = tc.items
+        .filter(it => it.str && it.str.trim())
+        .map(it => ({ s: it.str.trim(), x: it.transform[4], y: it.transform[5], w: it.width || 0 }));
+      if (!items.length) return null;
+
+      // rebuild lines (same y, left to right)
+      const sorted = [...items].sort((a, b) => b.y - a.y || a.x - b.x);
+      const lines = [];
+      for (const it of sorted) {
+        const ln = lines.find(l => Math.abs(l.y - it.y) < 3);
+        if (ln) ln.items.push(it); else lines.push({ y: it.y, items: [it] });
+      }
+      lines.forEach(l => l.items.sort((a, b) => a.x - b.x));
+      const text = lines.map(l => l.items.map(i => i.s).join(' ')).join('\n');
+
+      // Sealing column: the first number to the right of "Lane N" on the same row
+      const seals = new Array(LANES).fill(null);
+      for (const l of lines) {
+        const joined = l.items.map(i => i.s).join(' ');
+        const m = joined.match(/^Lane\s*([1-8])\s+(\d+)/i);
+        if (m) seals[+m[1] - 1] = parseInt(m[2], 10);
+      }
+      return { text, seals };
+    }
+
+    // ---- Route 2: scanned/image PDFs — find the table grid and read each cell ----
+    function findGroups(flags) {
+      const groups = [];
+      let start = -1;
+      for (let i = 0; i <= flags.length; i++) {
+        if (i < flags.length && flags[i]) { if (start < 0) start = i; }
+        else if (start >= 0) {
+          const last = groups[groups.length - 1];
+          if (last && start - last.b <= 3) last.b = i - 1;  // merge thick/double lines
+          else groups.push({ a: start, b: i - 1 });
+          start = -1;
+        }
+      }
+      return groups;
+    }
+
+    // ---- Simple digit matcher: compares each digit's shape with reference digits ----
+    const GW = 12, GH = 18;
+    function glyphVector(get, x0, y0, bw, bh) {
+      const v = new Float32Array(GW * GH);
+      for (let gy = 0; gy < GH; gy++) for (let gx = 0; gx < GW; gx++) {
+        const xa = x0 + Math.floor(gx * bw / GW), xb = x0 + Math.max(Math.floor((gx + 1) * bw / GW), Math.floor(gx * bw / GW) + 1);
+        const ya = y0 + Math.floor(gy * bh / GH), yb = y0 + Math.max(Math.floor((gy + 1) * bh / GH), Math.floor(gy * bh / GH) + 1);
+        let c = 0, n = 0;
+        for (let y = ya; y < yb; y++) for (let x = xa; x < xb; x++) { c += get(x, y); n++; }
+        v[gy * GW + gx] = n ? c / n : 0;
+      }
+      return v;
+    }
+    let digitTemplates = null;
+    function getTemplates() {
+      if (digitTemplates) return digitTemplates;
+      digitTemplates = [];
+      const fonts = ['Arial', 'Helvetica', 'Liberation Sans', 'DejaVu Sans', 'Verdana', 'Tahoma', 'sans-serif', 'Courier New', 'monospace'];
+      for (const font of fonts) for (const weight of ['normal', 'bold']) for (let d = 0; d <= 9; d++) {
+        const c = document.createElement('canvas'); c.width = 80; c.height = 100;
+        const x = c.getContext('2d', { willReadFrequently: true });
+        x.fillStyle = '#fff'; x.fillRect(0, 0, 80, 100);
+        x.fillStyle = '#000'; x.font = `${weight} 64px ${font}`; x.textBaseline = 'middle'; x.fillText(String(d), 10, 50);
+        const px = x.getImageData(0, 0, 80, 100).data;
+        const get = (xx, yy) => px[(yy * 80 + xx) * 4] < 128 ? 1 : 0;
+        let minX = 1e9, minY = 1e9, maxX = -1, maxY = -1;
+        for (let yy = 0; yy < 100; yy++) for (let xx = 0; xx < 80; xx++) if (get(xx, yy)) {
+          if (xx < minX) minX = xx; if (xx > maxX) maxX = xx; if (yy < minY) minY = yy; if (yy > maxY) maxY = yy;
+        }
+        if (maxX < 0) continue;
+        const bw = maxX - minX + 1, bh = maxY - minY + 1;
+        digitTemplates.push({ d, aspect: bw / bh, v: glyphVector(get, minX, minY, bw, bh) });
+      }
+      // extra hand-drawn "1" shapes (plain sans-serif 1, with and without a base), since fonts differ by device
+      for (const [stemW, flag, base] of [[0.45, 0.6, false], [0.55, 0.5, false], [0.4, 0.7, false], [0.45, 0.6, true]]) {
+        const c = document.createElement('canvas'); c.width = 80; c.height = 100;
+        const x = c.getContext('2d', { willReadFrequently: true });
+        x.fillStyle = '#fff'; x.fillRect(0, 0, 80, 100); x.fillStyle = '#000';
+        const W1 = base ? 34 : 20, sx = base ? 12 : (20 - Math.round(20 * stemW)), sw = Math.round(20 * stemW);
+        x.fillRect(10 + sx, 10, sw, 72);                                       // stem
+        x.beginPath(); x.moveTo(10 + sx, 10); x.lineTo(10 + sx - Math.round(20 * flag), 24);
+        x.lineTo(10 + sx - Math.round(20 * flag), 32); x.lineTo(10 + sx, 20); x.closePath(); x.fill();   // flag
+        if (base) x.fillRect(10, 74, W1, 8);
+        const px = x.getImageData(0, 0, 80, 100).data;
+        const get = (xx, yy) => px[(yy * 80 + xx) * 4] < 128 ? 1 : 0;
+        let minX = 1e9, minY = 1e9, maxX = -1, maxY = -1;
+        for (let yy = 0; yy < 100; yy++) for (let xx = 0; xx < 80; xx++) if (get(xx, yy)) {
+          if (xx < minX) minX = xx; if (xx > maxX) maxX = xx; if (yy < minY) minY = yy; if (yy > maxY) maxY = yy;
+        }
+        const bw = maxX - minX + 1, bh = maxY - minY + 1;
+        digitTemplates.push({ d: 1, aspect: bw / bh, v: glyphVector(get, minX, minY, bw, bh) });
+      }
+      return digitTemplates;
+    }
+    function matchDigit(get, x0, y0, bw, bh) {
+      const v = glyphVector(get, x0, y0, bw, bh), aspect = bw / bh;
+      let best = null, bestD = Infinity;
+      for (const t of getTemplates()) {
+        let dist = 0;
+        for (let i = 0; i < v.length; i++) { const e = v[i] - t.v[i]; dist += e * e; }
+        dist += 250 * (aspect - t.aspect) ** 2;
+        if (dist < bestD) { bestD = dist; best = t.d; }
+      }
+      return best;
+    }
+    // reads a number from the ink box: finds each separate blob of ink (one per digit)
+    function readNumber(dark, w, minX, minY, maxX, maxY) {
+      const bw = maxX - minX + 1, bh = maxY - minY + 1;
+      const label = new Int32Array(bw * bh);
+      const comps = [];
+      for (let y = 0; y < bh; y++) for (let x = 0; x < bw; x++) {
+        if (!dark[(minY + y) * w + minX + x] || label[y * bw + x]) continue;
+        const id = comps.length + 1, c = { id, a: x, b: x, t: y, btm: y, n: 0 };
+        const stack = [[x, y]]; label[y * bw + x] = id;
+        while (stack.length) {
+          const [cx, cy] = stack.pop(); c.n++;
+          if (cx < c.a) c.a = cx; if (cx > c.b) c.b = cx; if (cy < c.t) c.t = cy; if (cy > c.btm) c.btm = cy;
+          for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+            const nx = cx + dx, ny = cy + dy;
+            if (nx < 0 || ny < 0 || nx >= bw || ny >= bh || label[ny * bw + nx]) continue;
+            if (!dark[(minY + ny) * w + minX + nx]) continue;
+            label[ny * bw + nx] = id; stack.push([nx, ny]);
+          }
+        }
+        comps.push(c);
+      }
+      // digits are the tall blobs; small pieces that sit over a digit get merged into it
+      const tall = comps.filter(c => c.btm - c.t + 1 >= bh * 0.5).sort((p, q) => p.a - q.a);
+      for (const c of comps) if (!tall.includes(c)) {
+        const host = tall.find(t => c.a >= t.a - 2 && c.b <= t.b + 2);
+        if (host) { host.extra = (host.extra || []).concat(c.id); host.t = Math.min(host.t, c.t); host.btm = Math.max(host.btm, c.btm); }
+      }
+      // a small blob sitting on the bottom line between digits is a decimal point
+      const dots = comps.filter(c => !tall.includes(c) && !tall.some(t => (t.extra || []).includes(c.id))
+        && (c.btm - c.t + 1) < bh * 0.3 && (c.b - c.a + 1) < bh * 0.3 && c.btm >= bh * 0.7)
+        .map(c => ({ ...c, dot: true }));
+      const seq = [...tall, ...dots].sort((p, q) => p.a - q.a);
+      let out = '';
+      for (const c of seq) {
+        if (c.dot) { if (out && !out.includes('.')) out += '.'; continue; }
+        const ids = new Set([c.id, ...(c.extra || [])]);
+        const get = (x, y) => ids.has(label[(y) * bw + x]) ? 1 : 0;
+        out += matchDigit(get, c.a, c.t, c.b - c.a + 1, c.btm - c.t + 1);
+      }
+      out = out.replace(/\.$/, '');
+      return out === '' ? null : Number(out);
+    }
+
+    function readNumberInBox(canvas, box) {
+      const x0 = Math.max(0, Math.floor(box.x0) - 2), y0 = Math.max(0, Math.floor(box.y0) - 2);
+      const w = Math.min(canvas.width - x0, Math.ceil(box.x1 - box.x0) + 4), h = Math.min(canvas.height - y0, Math.ceil(box.y1 - box.y0) + 4);
+      if (w < 3 || h < 3) return null;
+      const px = canvas.getContext('2d', { willReadFrequently: true }).getImageData(x0, y0, w, h).data;
+      const dark = new Uint8Array(w * h);
+      let minX = 1e9, minY = 1e9, maxX = -1, maxY = -1;
+      for (let j = 0; j < w * h; j++) {
+        const i = j * 4, lum = 0.299 * px[i] + 0.587 * px[i + 1] + 0.114 * px[i + 2];
+        if (lum < 140) { dark[j] = 1; const x = j % w, y = (j / w) | 0;
+          if (x < minX) minX = x; if (x > maxX) maxX = x; if (y < minY) minY = y; if (y > maxY) maxY = y; }
+      }
+      if (maxX < 0) return null;
+      return readNumber(dark, w, minX, minY, maxX, maxY);
+    }
+
+    // On image PDFs, re-check the mean weight with the digit matcher (OCR often drops the decimal point)
+    function recheckMean(canvas, words) {
+      for (let i = 0; i < words.length - 1; i++) {
+        if (!/^value[\)\}\]]?:?$/i.test(words[i].text) || !/mean/i.test(words[i - 1]?.text || '')) continue;
+        const nxt = words[i + 1];
+        if (!/^[\d.,]+$/.test(nxt.text)) return null;
+        const v = readNumberInBox(canvas, nxt.bbox);
+        return (v !== null && String(v).includes('.')) ? v : null;
+      }
+      return null;
+    }
+
+    function readSealColumnOCR(canvas, startY) {
+      const W = canvas.width, H = canvas.height;
+      const y0 = Math.max(0, Math.min(H - 10, Math.round(startY)));
+      const xMax = Math.round(W * 0.65);   // the table sits on the left of the page
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+      const img = ctx.getImageData(0, y0, xMax, H - y0);
+      const w = img.width, h = img.height, px = img.data;
+      // dark = ink. Yellow highlighter is bright, so it counts as paper.
+      const dark = new Uint8Array(w * h);
+      for (let i = 0, j = 0; j < w * h; i += 4, j++) {
+        const lum = 0.299 * px[i] + 0.587 * px[i + 1] + 0.114 * px[i + 2];
+        dark[j] = lum < 140 ? 1 : 0;
+      }
+
+      // vertical grid lines
+      const colCount = new Array(w).fill(0);
+      for (let x = 0; x < w; x++) { let c = 0; for (let y = 0; y < h; y++) c += dark[y * w + x]; colCount[x] = c; }
+      const maxCol = Math.max(...colCount);
+      if (maxCol < 50) return null;
+      const vLines = findGroups(colCount.map(c => c > maxCol * 0.5));
+      if (vLines.length < 3) return null;
+
+      // Sealing column = between the 2nd and 3rd vertical line (after the "Lane" label boxes)
+      const xa = vLines[1].b + 4, xb = vLines[2].a - 4;
+      if (xb - xa < 10) return null;
+      const stripW = xb - xa;
+
+      // horizontal lines inside that column
+      const rowFlags = [];
+      for (let y = 0; y < h; y++) { let c = 0; for (let x = xa; x < xb; x++) c += dark[y * w + x]; rowFlags.push(c > stripW * 0.7); }
+      const hLines = findGroups(rowFlags);
+      const cells = [];
+      for (let i = 0; i < hLines.length - 1; i++) {
+        const top = hLines[i].b + 1, bot = hLines[i + 1].a - 1;
+        if (bot - top >= 12) cells.push({ top, bot });
+      }
+      // keep cells of a normal row height (drops slivers between the table and page lines)
+      const hs = cells.map(c => c.bot - c.top).sort((a, b) => a - b);
+      const med = hs[Math.floor(hs.length / 2)] || 0;
+      const rowCells = cells.filter(c => { const ht = c.bot - c.top; return ht > med * 0.7 && ht < med * 1.4; });
+      if (rowCells.length < LANES) return null;
+      const laneCells = rowCells.slice(-LANES);   // the cells above are the header
+
+      const seals = [];
+      for (const cell of laneCells) {
+        const pad = 3, cx = xa + pad, cw = stripW - 2 * pad, cy = cell.top + pad, ch = cell.bot - cell.top - 2 * pad;
+        // tight box around the ink in the cell
+        let minX = 1e9, minY = 1e9, maxX = -1, maxY = -1, ink = 0;
+        for (let y = cy; y < cy + ch; y++) for (let x = cx; x < cx + cw; x++) if (dark[y * w + x]) {
+          ink++; if (x < minX) minX = x; if (x > maxX) maxX = x; if (y < minY) minY = y; if (y > maxY) maxY = y;
+        }
+        if (ink < 8) { seals.push(null); continue; }
+        seals.push(readNumber(dark, w, minX, minY, maxX, maxY));
+
+      }
+      return seals;
+    }
+
+    async function analyse(file) {
+      const { pdf, page } = await openFirstPage(file);
+      try {
+        let values = null, seals = new Array(LANES).fill(null), source = 'ocr';
+
+        const tl = await readTextLayer(page);
+        if (tl && /Cups/i.test(tl.text)) {
+          values = extractValues(tl.text);
+          seals = tl.seals;
+          source = 'text';
+        }
+
+        const needOCR = !values || !values.cupsGood || !values.cupsMean || seals.some(s => s === null);
+        if (needOCR) {
+          const canvas = await renderPage(page);
+          const r = await (await getWorker()).recognize(canvas);
+          if (!values || !values.cupsGood || !values.cupsMean) {
+            values = extractValues(r.data.text || '');
+            const m2 = recheckMean(canvas, r.data.words || []);
+            if (m2 !== null) values.cupsMean = m2;
+            console.log('OCR text for', file.name, '\n', r.data.text);
+          }
+          if (seals.some(s => s === null)) {
+            const ec = (r.data.words || []).find(wd => /error\s*counter/i.test(wd.text));
+            const ocrSeals = readSealColumnOCR(canvas, ec ? ec.bbox.y1 : canvas.height * 0.35);
+            if (ocrSeals) seals = seals.map((s, i) => s ?? ocrSeals[i]);
+          }
+        }
+        // mean weights normally have decimals; a whole number from a scan is probably misread
+        const meanCheck = source === 'ocr' && values.cupsMean !== null && Number.isInteger(values.cupsMean);
+        return { ...values, seals, source, meanCheck };
+      } finally {
+        pdf.destroy();
+      }
+    }
+
     // ---------- Excel ----------
     async function buildExcel(rows) {
       const wb = new ExcelJS.Workbook();
       wb.calcProperties.fullCalcOnLoad = true;
       const ws = wb.addWorksheet('Production Summary');
 
-      const headers = ['File Name', 'Recipe', 'Cups (Good)', 'Cups Mean Value (gr)', 'Total Weight (gr)'];
+      const sealHeaders = Array.from({ length: LANES }, (_, i) => `Seal Check L${i + 1}`);
+      const headers = ['File Name', 'Recipe', 'Cups (Good)', 'Cups Mean Value (gr)', ...sealHeaders, 'Total Weight (gr)'];
+      const TOTAL_COL = headers.length;                 // M
+      const TOTAL_L = String.fromCharCode(64 + TOTAL_COL);
       const navyFill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1F4E79' } };
       const altFill  = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFD6E4F0' } };
+      const warnFill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFFF2CC' } };
       const headerFont = { bold: true, color: { argb: 'FFFFFFFF' }, name: 'Calibri', size: 11 };
       const rowFont = { name: 'Calibri', size: 11 };
 
@@ -456,14 +744,16 @@
 
       let r = 2;
       for (const row of rows) {
-        const vals = [row.filename, row.recipe || '', row.cupsGood, row.cupsMean];
+        const vals = [row.filename, row.recipe || '', row.cupsGood, row.cupsMean, ...row.seals];
         vals.forEach((v, i) => {
           const c = ws.getCell(r, i + 1);
-          c.value = v; c.font = rowFont;
-          if (r % 2 === 0) c.fill = altFill;
+          c.value = v === null ? '?' : v;
+          c.font = rowFont;
+          if (v === null || (i === 3 && row.meanCheck)) c.fill = warnFill;   // could not be read / needs a check
+          else if (r % 2 === 0) c.fill = altFill;
           c.alignment = { horizontal: i <= 1 ? 'left' : 'center' };
         });
-        const e = ws.getCell(r, 5);
+        const e = ws.getCell(r, TOTAL_COL);
         e.value = { formula: `C${r}*D${r}`, result: row.cupsGood * row.cupsMean };
         e.font = rowFont;
         if (r % 2 === 0) e.fill = altFill;
@@ -476,12 +766,12 @@
       const lab = ws.getCell(totalRow, 1);
       lab.value = 'Weighted Average Mean Value';
       lab.font = headerFont; lab.fill = navyFill; lab.alignment = { horizontal: 'left' };
-      [2, 3, 4].forEach(col => { const c = ws.getCell(totalRow, col); c.value = ''; c.fill = navyFill; });
+      for (let col = 2; col < TOTAL_COL; col++) { const c = ws.getCell(totalRow, col); c.value = ''; c.fill = navyFill; }
 
       const sumW = rows.reduce((s, x) => s + x.cupsGood * x.cupsMean, 0);
       const sumC = rows.reduce((s, x) => s + x.cupsGood, 0);
-      const avg = ws.getCell(totalRow, 5);
-      avg.value = { formula: `SUM(E2:E${last})/SUM(C2:C${last})`, result: sumC ? sumW / sumC : 0 };
+      const avg = ws.getCell(totalRow, TOTAL_COL);
+      avg.value = { formula: `SUM(${TOTAL_L}2:${TOTAL_L}${last})/SUM(C2:C${last})`, result: sumC ? sumW / sumC : 0 };
       avg.font = { bold: true, name: 'Calibri', size: 11 };
       avg.fill = altFill;
       avg.alignment = { horizontal: 'center' };
@@ -490,7 +780,8 @@
       ws.getColumn(2).width = 30;
       ws.getColumn(3).width = 18;
       ws.getColumn(4).width = 22;
-      ws.getColumn(5).width = 22;
+      for (let col = 5; col < TOTAL_COL; col++) ws.getColumn(col).width = 15;
+      ws.getColumn(TOTAL_COL).width = 22;
 
       const buf = await wb.xlsx.writeBuffer();
       return new Blob([buf], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
@@ -513,7 +804,7 @@
       const rows = [], skipped = [];
       try {
         setStatus('processing', '<div class="spinner"></div> Loading text reader (first time only)…');
-        const worker = await getWorker();
+        await getWorker();
 
         for (let i = 0; i < files.length; i++) {
           const f = files[i];
@@ -521,16 +812,19 @@
           states[f.name] = { text: 'reading…', cls: '' };
           renderFiles();
           try {
-            const canvas = await renderFirstPage(f);
-            const { data } = await worker.recognize(canvas);
-            const v = extractValues(data.text || '');
+            const v = await analyse(f);
             if (!v.cupsGood || !v.cupsMean) {
               skipped.push(f.name);
               states[f.name] = { text: 'values not found', cls: 'bad' };
-              console.log('OCR text for', f.name, '\n', data.text);
             } else {
               rows.push({ filename: f.name, ...v });
-              states[f.name] = { text: '✓', cls: 'ok' };
+              const missing = v.seals.filter(x => x === null).length;
+              const notes = [];
+              if (missing) notes.push(`${missing} seal lane${missing > 1 ? 's' : ''} unread`);
+              if (v.meanCheck) notes.push('check mean');
+              states[f.name] = notes.length
+                ? { text: `✓ (${notes.join(', ')})`, cls: 'bad' }
+                : { text: '✓', cls: 'ok' };
             }
           } catch (err) {
             console.error(f.name, err);
