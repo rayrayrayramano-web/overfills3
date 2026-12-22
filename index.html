@@ -772,16 +772,18 @@
       wb.calcProperties.fullCalcOnLoad = true;
       const ws = wb.addWorksheet('Production Summary');
 
+      // Layout: A File | B Recipe | C Cups good | D Mean | E Total weight | F–M Seal L1–8 | N–U TU2 L1–8
+      const col = n => { let s = ''; while (n > 0) { const m = (n - 1) % 26; s = String.fromCharCode(65 + m) + s; n = Math.floor((n - 1) / 26); } return s; };
       const sealHeaders = Array.from({ length: LANES }, (_, i) => `Seal Check L${i + 1}`);
       const tu2Headers = Array.from({ length: LANES }, (_, i) => `TU2 L${i + 1}`);
-      const headers = ['File Name', 'Recipe', 'Cups (Good)', 'Cups Mean Value (gr)', ...sealHeaders, ...tu2Headers, 'Total Weight (gr)'];
-      const TOTAL_COL = headers.length;                 // U
-      const TOTAL_L = String.fromCharCode(64 + TOTAL_COL);
+      const headers = ['File Name', 'Recipe', 'Cups (Good)', 'Cups Mean Value (gr)', 'Total Weight (gr)', ...sealHeaders, ...tu2Headers];
+      const WEIGHT_COL = 5, SEAL_FIRST = 6, SEAL_LAST = SEAL_FIRST + LANES - 1, TU2_FIRST = SEAL_LAST + 1, TU2_LAST = TU2_FIRST + LANES - 1;
       const navyFill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1F4E79' } };
       const altFill  = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFD6E4F0' } };
       const warnFill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFFF2CC' } };
       const headerFont = { bold: true, color: { argb: 'FFFFFFFF' }, name: 'Calibri', size: 11 };
       const rowFont = { name: 'Calibri', size: 11 };
+      const boldFont = { bold: true, name: 'Calibri', size: 11 };
 
       headers.forEach((h, i) => {
         const c = ws.getCell(1, i + 1);
@@ -791,44 +793,73 @@
 
       let r = 2;
       for (const row of rows) {
-        const vals = [row.filename, row.recipe || '', row.cupsGood, row.cupsMean, ...row.seals, ...row.tu2];
-        vals.forEach((v, i) => {
-          const c = ws.getCell(r, i + 1);
+        const cells = [
+          [1, row.filename], [2, row.recipe || ''], [3, row.cupsGood], [4, row.cupsMean],
+          ...row.seals.map((v, i) => [SEAL_FIRST + i, v]),
+          ...row.tu2.map((v, i) => [TU2_FIRST + i, v]),
+        ];
+        for (const [ci, v] of cells) {
+          const c = ws.getCell(r, ci);
           c.value = v === null ? '?' : v;
           c.font = rowFont;
-          if (v === null || (i === 3 && row.meanCheck)) c.fill = warnFill;   // could not be read / needs a check
+          if (v === null || (ci === 4 && row.meanCheck)) c.fill = warnFill;   // could not be read / needs a check
           else if (r % 2 === 0) c.fill = altFill;
-          c.alignment = { horizontal: i <= 1 ? 'left' : 'center' };
-        });
-        const e = ws.getCell(r, TOTAL_COL);
+          c.alignment = { horizontal: ci <= 2 ? 'left' : 'center' };
+        }
+        const e = ws.getCell(r, WEIGHT_COL);
         e.value = { formula: `C${r}*D${r}`, result: row.cupsGood * row.cupsMean };
         e.font = rowFont;
         if (r % 2 === 0) e.fill = altFill;
         e.alignment = { horizontal: 'center' };
         r++;
       }
+      const first = 2, last = r - 1;
 
-      const last = r - 1;
-      const totalRow = r + 1;
-      const lab = ws.getCell(totalRow, 1);
-      lab.value = 'Weighted Average Mean Value';
-      lab.font = headerFont; lab.fill = navyFill; lab.alignment = { horizontal: 'left' };
-      for (let col = 2; col < TOTAL_COL; col++) { const c = ws.getCell(totalRow, col); c.value = ''; c.fill = navyFill; }
+      function labelRow(rowNo, text, upto) {
+        const c = ws.getCell(rowNo, 1);
+        c.value = text; c.font = headerFont; c.fill = navyFill; c.alignment = { horizontal: 'left' };
+        for (let ci = 2; ci <= upto; ci++) ws.getCell(rowNo, ci).fill = navyFill;
+      }
+      function totalCell(rowNo, ci, formula, result) {
+        const c = ws.getCell(rowNo, ci);
+        c.value = { formula, result }; c.font = boldFont; c.fill = altFill; c.alignment = { horizontal: 'center' };
+      }
+      const sumOf = (ci) => rows.reduce((t, x) => {
+        const v = ci <= SEAL_LAST ? x.seals[ci - SEAL_FIRST] : x.tu2[ci - TU2_FIRST];
+        return t + (typeof v === 'number' ? v : 0);
+      }, 0);
 
-      const sumW = rows.reduce((s, x) => s + x.cupsGood * x.cupsMean, 0);
-      const sumC = rows.reduce((s, x) => s + x.cupsGood, 0);
-      const avg = ws.getCell(totalRow, TOTAL_COL);
-      avg.value = { formula: `SUM(${TOTAL_L}2:${TOTAL_L}${last})/SUM(C2:C${last})`, result: sumC ? sumW / sumC : 0 };
-      avg.font = { bold: true, name: 'Calibri', size: 11 };
-      avg.fill = altFill;
-      avg.alignment = { horizontal: 'center' };
+      // Row: weighted average mean weight (in the Total Weight column)
+      const avgRow = last + 2;
+      labelRow(avgRow, 'Weighted Average Mean Value', WEIGHT_COL - 1);
+      const sumW = rows.reduce((t, x) => t + x.cupsGood * x.cupsMean, 0);
+      const sumC = rows.reduce((t, x) => t + x.cupsGood, 0);
+      totalCell(avgRow, WEIGHT_COL, `SUM(${col(WEIGHT_COL)}${first}:${col(WEIGHT_COL)}${last})/SUM(C${first}:C${last})`, sumC ? sumW / sumC : 0);
+
+      // Row: total for each lane (seal check and TU2)
+      const laneRow = avgRow + 1;
+      labelRow(laneRow, 'Total per Lane', WEIGHT_COL);
+      for (let ci = SEAL_FIRST; ci <= TU2_LAST; ci++) {
+        totalCell(laneRow, ci, `SUM(${col(ci)}${first}:${col(ci)}${last})`, sumOf(ci));
+      }
+
+      // Two rows below: grand totals across all 8 lanes
+      const sealTotRow = laneRow + 2, tu2TotRow = sealTotRow + 1;
+      let sealAll = 0, tu2All = 0;
+      for (let ci = SEAL_FIRST; ci <= SEAL_LAST; ci++) sealAll += sumOf(ci);
+      for (let ci = TU2_FIRST; ci <= TU2_LAST; ci++) tu2All += sumOf(ci);
+      labelRow(sealTotRow, 'Total Seal Check (all 8 lanes)', WEIGHT_COL);
+      totalCell(sealTotRow, SEAL_FIRST, `SUM(${col(SEAL_FIRST)}${laneRow}:${col(SEAL_LAST)}${laneRow})`, sealAll);
+      labelRow(tu2TotRow, 'Total TU2 (all 8 lanes)', WEIGHT_COL);
+      totalCell(tu2TotRow, SEAL_FIRST, `SUM(${col(TU2_FIRST)}${laneRow}:${col(TU2_LAST)}${laneRow})`, tu2All);
 
       ws.getColumn(1).width = 40;
       ws.getColumn(2).width = 30;
-      ws.getColumn(3).width = 18;
-      ws.getColumn(4).width = 22;
-      for (let col = 5; col < TOTAL_COL; col++) ws.getColumn(col).width = col < 5 + LANES ? 15 : 10;
-      ws.getColumn(TOTAL_COL).width = 22;
+      ws.getColumn(3).width = 14;
+      ws.getColumn(4).width = 20;
+      ws.getColumn(5).width = 18;
+      for (let ci = SEAL_FIRST; ci <= TU2_LAST; ci++) ws.getColumn(ci).width = ci <= SEAL_LAST ? 14 : 9;
+      ws.views = [{ state: 'frozen', xSplit: 1, ySplit: 1 }];
 
       const buf = await wb.xlsx.writeBuffer();
       return new Blob([buf], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
