@@ -751,6 +751,14 @@
     }
 
     function isMachine2859(text) { return /-\s*2859(?!\d)/.test(text || ''); }
+    // Machine 2859 rule: the mean weight is always 3 digits before the decimal point (e.g. 309.45).
+    // A mean of 0 (no weighing) is left alone.
+    function apply2859Rule(mean) {
+      if (mean === null || mean === undefined || mean === 0) return { mean, adjusted: false };
+      const digits = String(mean).replace('.', '');
+      const fixed = digits.length >= 3 ? Number(digits.slice(0, 3) + '.' + digits.slice(3)) : mean;
+      return { mean: fixed, adjusted: fixed !== mean };
+    }
 
     async function analyse(file) {
       const { pdf, page } = await openFirstPage(file);
@@ -800,6 +808,9 @@
         if (isMachine2713(allText) || isMachine2713(file.name)) {
           const r2 = apply2713Rule(values.cupsMean);
           values.cupsMean = r2.mean; meanAdjusted = r2.adjusted;
+        } else if (is2859) {
+          const r3 = apply2859Rule(values.cupsMean);
+          values.cupsMean = r3.mean; meanAdjusted = r3.adjusted;
         }
         // mean weights normally have decimals; a whole number from a scan is probably misread
         const meanCheck = source === 'ocr' && values.cupsMean !== null && values.cupsMean !== 0 && Number.isInteger(values.cupsMean);
@@ -947,7 +958,7 @@
               const notes = [];
               if (missing) notes.push(`${missing} lane value${missing > 1 ? 's' : ''} unread`);
               if (v.meanCheck) notes.push('check mean');
-              if (v.meanAdjusted) notes.push('mean fixed by 2713 rule');
+              if (v.meanAdjusted) notes.push(`mean fixed by ${v.is2859 ? '2859' : '2713'} rule`);
               if (v.laneCount > sheetLanes) notes.push(`lanes ${sheetLanes + 1}–${v.laneCount} not in a ${sheetLanes}-lane sheet`);
               states[f.name] = notes.length
                 ? { text: `✓ (${notes.join(', ')})`, cls: 'bad' }
